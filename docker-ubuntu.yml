@@ -1,0 +1,103 @@
+---
+- name: Provisionar Ubuntu con Docker
+  hosts: docker_hosts
+  become: true
+  vars:
+    # Cambia esto por el usuario NO root que usas para conectarte
+    target_user: "{{ ansible_user | default('ubuntu') }}"
+    docker_apt_arch: "arch={{ (ansible_architecture == 'aarch64') | ternary('arm64','amd64') }}"
+    docker_repo_codename: "{{ ansible_lsb.codename | default('jammy') }}"
+  tasks:
+    - name: Asegurar apt actualizado y paquetes base
+      apt:
+        update_cache: true
+        cache_valid_time: 3600
+        name:
+          - ca-certificates
+          - curl
+          - gnupg
+          - lsb-release
+        state: present
+
+    - name: Crear directorio de llaves APT de Docker
+      file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+
+    - name: Descargar llave GPG de Docker (si no existe)
+      shell: |
+        test -f /etc/apt/keyrings/docker.gpg || \
+        curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+      args:
+        executable: /bin/bash
+
+    - name: Permisos de la llave
+      file:
+        path: /etc/apt/keyrings/docker.gpg
+        mode: "0644"
+
+    - name: Configurar repo de Docker
+      copy:
+        dest: /etc/apt/sources.list.d/docker.list
+        mode: "0644"
+        content: |
+          deb [signed-by=/etc/apt/keyrings/docker.gpg {{ docker_apt_arch }}] https://download.docker.com/linux/ubuntu {{ docker_repo_codename }} stable
+
+    - name: Instalar Docker Engine y herramientas
+      apt:
+        update_cache: true
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-compose-plugin
+        state: present
+
+    - name: Crear configuración de Docker daemon (opcional recomendado)
+      copy:
+        dest: /etc/docker/daemon.json
+        mode: "0644"
+        content: |
+          {
+            "exec-opts": ["native.cgroupdriver=systemd"],
+            "log-driver": "json-file",
+            "log-opts": { "max-size": "10m", "max-file": "3" },
+            "storage-driver": "overlay2"
+          }
+      notify: Reiniciar Docker
+
+    - name: Habilitar y arrancar Docker y containerd
+      systemd:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop:
+        - containerd
+        - docker
+
+    - name: Agregar {{ target_user }} al grupo docker (para usar sin sudo tras relogueo)
+      user:
+        name: "{{ target_user }}"
+        append: true
+        groups: docker
+
+    - name: Probar que el binario de docker existe
+      stat:
+        path: /usr/bin/docker
+      register: docker_bin
+
+    - name: Probar ejecución de docker (con sudo la primera vez)
+      command: docker --version
+      register: docker_version
+      changed_when: false
+      when: docker_bin.stat.exists
+
+    - name: Mostrar versión
+      debug:
+        msg: "Docker instalado: {{ docker_version.stdout | default('desconocido') }}"
+  handlers:
+    - name: Reiniciar Docker
+      systemd:
+        name: docker
+        state: restarted
